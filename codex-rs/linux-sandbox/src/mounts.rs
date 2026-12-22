@@ -7,6 +7,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 #[derive(Debug, Serialize)]
@@ -108,7 +110,12 @@ impl BwrapArgs {
                 Op::Dir(_) => args.push("--dir".into()),
                 Op::RemountReadOnly => args.push("--remount-ro".into()),
                 Op::Symlink(link) => args.extend(["--symlink".into(), link.into()]),
-                Op::Dev => args.push("--dev".into()),
+                Op::Dev => {
+                    args.extend(["--dev".into(), dest.into_os_string()]);
+                    // Bind immediately after the private device tree, before later masks.
+                    append_render_node(&mut args, option_env!("CODEX_BUILD_DRM_RENDER_NODE"))?;
+                    continue;
+                }
                 Op::Proc => args.push("--proc".into()),
             }
             args.push(dest.into_os_string());
@@ -122,5 +129,74 @@ impl BwrapArgs {
         let mut argv: Vec<OsString> = self.args.into_iter().map(OsString::from).collect();
         argv.splice(pos..pos, args);
         Ok((argv, self.preserved_files))
+    }
+}
+
+// A build-time grant, never taken from the command environment or workspace.
+// Keep this separate from writable roots and their .git protection overlays.
+const RENDER_NODE: &str = "/dev/dri/renderD128";
+
+fn append_render_node(args: &mut Vec<OsString>, grant: Option<&str>) -> io::Result<()> {
+    let Some(node) = grant else {
+        return Ok(());
+    };
+    if node != RENDER_NODE || !std::fs::symlink_metadata("/dev/dri")?.is_dir() {
+        return Err(io::Error::other("invalid DRM render node grant"));
+    }
+    let metadata = std::fs::symlink_metadata(node)?;
+    if !metadata.file_type().is_char_device()
+        || libc::major(metadata.rdev()) != 226
+        || libc::minor(metadata.rdev()) != 128
+    {
+        return Err(io::Error::other("expected DRM character device 226:128"));
+    }
+    append_render_bind(args);
+    Ok(())
+}
+
+fn append_render_bind(args: &mut Vec<OsString>) {
+    args.extend(
+        ["--dir", "/dev/dri", "--dev-bind", RENDER_NODE, RENDER_NODE].map(OsString::from),
+    );
+}
+
+#[cfg(test)]
+mod render_node_tests {
+    use super::*;
+
+    #[test]
+    fn default_keeps_private_devices() -> io::Result<()> {
+        let mut args = Vec::new();
+        append_render_node(&mut args, None)?;
+        assert!(args.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_other_devices_and_directories() {
+        for path in ["/dev", "/dev/dri", "/dev/dri/card1", "/dev/null"] {
+            let mut args = Vec::new();
+            assert!(append_render_node(&mut args, Some(path)).is_err());
+            assert!(args.is_empty());
+        }
+    }
+
+    #[test]
+    fn binds_only_render_device_after_private_dev() {
+        let mut args = vec![OsString::from("--dev"), OsString::from("/dev")];
+        append_render_bind(&mut args);
+        assert_eq!(
+            args,
+            [
+                "--dev",
+                "/dev",
+                "--dir",
+                "/dev/dri",
+                "--dev-bind",
+                "/dev/dri/renderD128",
+                "/dev/dri/renderD128",
+            ]
+            .map(OsString::from)
+        );
     }
 }
